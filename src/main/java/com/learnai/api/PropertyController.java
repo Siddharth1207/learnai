@@ -193,13 +193,14 @@ public class PropertyController {
 
     /**
      * Orders a paid service: CONTACT_UNLOCK, DOCUMENT_VERIFICATION, SITE_VISIT or LOCATION_INSIGHTS (real-time web
-     * research with a buy/rent/hold recommendation; 503 until TAVILY_API_KEY is set).
+     * research with a buy/rent/hold recommendation; 503 until TAVILY_API_KEY is set). With Razorpay enabled the order
+     * is returned PAYMENT_PENDING with the checkout ids; confirm it through {@code /api/payments/razorpay/verify}.
      */
     @PostMapping(path = "/{id}/services/{code}", consumes = MediaType.APPLICATION_JSON_VALUE)
     @ResponseStatus(HttpStatus.CREATED)
     public PaidServiceOrder orderService(@PathVariable String id, @PathVariable PaidServiceCode code,
             @Valid @RequestBody PaidServiceRequest request) {
-        return serviceOrders.order(id, code, request);
+        return serviceOrders.order(id, code, request).publicView();
     }
 
     private static long[] parseRange(String range, long size) {

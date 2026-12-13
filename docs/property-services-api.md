@@ -36,6 +36,12 @@ problem responses (`404` unknown listing, `409` unavailable, `422` incomplete vo
 | `POST` | `/api/properties/{id}/services/DOCUMENT_VERIFICATION` | Paid title/survey/ownership verification |
 | `POST` | `/api/properties/{id}/services/SITE_VISIT` | Paid site-visit booking (date + time required) |
 | `POST` | `/api/properties/{id}/services/LOCATION_INSIGHTS` | Paid real-time web research with a buy/rent/hold recommendation |
+| `POST` | `/api/payments/razorpay/verify` | Verify the ids Razorpay Checkout returned after payment |
+| `POST` | `/api/payments/razorpay/webhook` | Signed Razorpay webhook (raw body + `X-Razorpay-Signature`) |
+| `GET` | `/api/payments/orders/{id}` | Current order; polls Razorpay and fulfils deferred work while pending |
+| `POST` | `/api/payments/orders/{id}/cancel` | Cancel a pending checkout (`{"reason": "..."}`) |
+| `POST` | `/api/payments/orders/{id}/refund` | Admin refund; requires `X-Admin-Key` |
+| `GET` | `/api/payments/orders/{id}/events` | Payment audit trail |
 
 Purchases (`POST /{id}/purchase`) keep their current behaviour. A `RENT` listing is still
 purchase/booking-like: the buyer commits at the listed monthly rent; `409` when already taken.
@@ -208,19 +214,112 @@ Request:
 ```
 
 `buyerName` and `buyerContact` are required. `preferredDate` + `preferredTime` are required for
-`SITE_VISIT` only, must be in the future, and are read as IST (`+05:30`). No payment provider is
-configured yet, so orders are recorded as `PAID` immediately (wire a gateway before saving the order);
-`REQUESTED` is reserved for an asynchronous provider. The response is a `PaidServiceOrder`:
+`SITE_VISIT` only, must be in the future, and are read as IST (`+05:30`).
+
+### Payment lifecycle
+
+Payments are collected through the official Razorpay MCP server in the local Docker Desktop MCP Toolkit
+(`docker mcp gateway run --profile profile --transport stdio`). The backend keeps the Key Secret and verifies the
+Checkout signature itself; only the public `keyId` is sent to the browser.
+
+1. **Create** — `POST /api/properties/{id}/services/{code}` saves the order as `PAYMENT_PENDING` and creates a
+   Razorpay order. The response carries `payment`:
+
+   ```json
+   {
+     "id": "9a0c...",
+     "propertyId": "urban-sale-1",
+     "service": "CONTACT_UNLOCK",
+     "amount": 199,
+     "currency": "INR",
+     "status": "PAYMENT_PENDING",
+     "purchasedAt": "2026-11-19T09:15:00Z",
+     "payment": {
+       "provider": "RAZORPAY",
+       "orderId": "order_R7uLw5FqXc9tYz",
+       "keyId": "rzp_test_...",
+       "amountPaise": 19900,
+       "currency": "INR",
+       "status": "CREATED",
+       "checkoutName": "Dealer Free Properties",
+       "createdAt": "2026-11-19T09:15:00Z",
+       "expiresAt": "2026-11-19T09:45:00Z"
+     }
+   }
+   ```
+
+   The service result (`sellerContact`/`fullAddress`, `verification`, `meeting`, `locationInsights`) is **not**
+   included while the order is pending; the response goes through `PaidServiceOrder.publicView()`. If Razorpay is not
+   configured (keys missing, Docker not running, profile invalid) the endpoint answers `503` with an actionable
+   message and saves nothing.
+
+2. **Pay** — the Angular page loads `https://checkout.razorpay.com/v1/checkout.js` with `key`, `order_id`, `amount`
+   (= `amountPaise`), `currency`, `name` and the buyer prefill, then opens Checkout.
+
+3. **Verify** — after Checkout succeeds the browser posts
+   `{"razorpayOrderId","razorpayPaymentId","razorpaySignature"}` to `POST /api/payments/razorpay/verify`. The backend
+   checks `HMAC-SHA256(orderId + "|" + paymentId, keySecret)` in constant time, captures the payment if Razorpay has it
+   only `authorized`, marks the order `PAID`, fulfils deferred work and records a `CHECKOUT_VERIFIED` event. A wrong
+   signature is `400`; an unknown Razorpay order is `404`; a cancelled/refunded order is `409`.
+
+4. **Webhook (recommended)** — configure `POST /api/payments/razorpay/webhook` in the Razorpay dashboard with
+   `RAZORPAY_WEBHOOK_SECRET` and the events `payment.captured`, `order.paid`, `payment.failed` and `refund.processed`.
+   The raw body is verified against `X-Razorpay-Signature`; after a valid signature the endpoint always answers `200`
+   (`ok`) so Razorpay stops retrying. Unknown orders are ignored. Without the secret the endpoint answers `503`.
+
+5. **Poll (fallback)** — `GET /api/payments/orders/{id}` returns the order and, while it is `PAYMENT_PENDING`, asks
+   Razorpay for captured payments. The Angular page polls every 4 seconds for up to 5 minutes after the checkout
+   window closes. Once the order is `PAID`, this endpoint also retries fulfilment (used for `LOCATION_INSIGHTS` when
+   Tavily was temporarily unavailable).
+
+6. **Cancel** — `POST /api/payments/orders/{id}/cancel` with `{"reason": "..."}` marks a pending order `CANCELLED`
+   (payment status `CANCELLED`) and records who cancelled it. Razorpay orders cannot be deleted over MCP; they expire
+   on their own and no money is captured. Cancelling a paid order is `409`. A pending order older than
+   `learnai.payments.pending-ttl` (default 30 minutes) is marked `CANCELLED` with payment status `EXPIRED` on the next
+   refresh/poll.
+
+7. **Refund** — `POST /api/payments/orders/{id}/refund` requires `X-Admin-Key` equal to `LEARNAI_ADMIN_KEY` (`403`
+   otherwise, `503` when no admin key is configured) and only works for a `PAID` order (`409` otherwise). It calls
+   `create_refund` for the full amount, stores `payment.refundId`, marks the order `REFUNDED` and hides the service
+   result again. Razorpay's `refund.processed` webhook does the same when refunds are issued from the dashboard.
+
+8. **Audit** — every step appends to `payment_events` (`orderId`, `propertyId`, `service`, `type`, `message`,
+   `reference`, `occurredAt`) and to the application log: `ORDER_CREATED`, `PAYMENT_START_FAILED`,
+   `CHECKOUT_VERIFIED`, `CHECKOUT_SIGNATURE_INVALID`, `WEBHOOK_PAYMENT_CAPTURED`, `WEBHOOK_PAYMENT_FAILED`,
+   `WEBHOOK_REFUND`, `WEBHOOK_INVALID_SIGNATURE`, `PAYMENT_AMOUNT_MISMATCH`, `PAYMENT_EXPIRED`, `CANCELLED`,
+   `REFUNDED`, `FULFILMENT_FAILED` and `DUPLICATE_EVENT`. Read them with
+   `GET /api/payments/orders/{id}/events`.
+
+`status` values: `PAYMENT_PENDING`, `PAID`, `CANCELLED`, `REFUNDED`, `FAILED`; `REQUESTED` is reserved for an
+asynchronous provider. Payment statuses: `CREATED`, `PAID`, `FAILED`, `CANCELLED`, `EXPIRED`, `REFUNDED`.
+
+With `LEARNAI_PAYMENTS_MODE=simulated` no Razorpay order is created: the order is `PAID` immediately with
+`payment.provider = "SIMULATED"`, the location report runs at order time, and refunds are recorded locally. The
+WireMock demo and the unit tests use this mode.
+
+Once `PAID`, the response is the same `PaidServiceOrder` with the service result filled in:
 
 ```json
 {
-  "id": "order-1",
+  "id": "9a0c...",
   "propertyId": "urban-sale-1",
   "service": "CONTACT_UNLOCK",
   "amount": 199,
   "currency": "INR",
   "status": "PAID",
   "purchasedAt": "2026-11-19T09:15:00Z",
+  "payment": {
+    "provider": "RAZORPAY",
+    "orderId": "order_R7uLw5FqXc9tYz",
+    "paymentId": "pay_9xY...",
+    "keyId": "rzp_test_...",
+    "amountPaise": 19900,
+    "currency": "INR",
+    "status": "PAID",
+    "checkoutName": "Dealer Free Properties",
+    "createdAt": "2026-11-19T09:15:00Z",
+    "expiresAt": "2026-11-19T09:45:00Z"
+  },
   "sellerContact": "+91 98100 00001",
   "fullAddress": {
     "street": "12 MG Road, Flat 504, Lotus Residency",
@@ -309,7 +408,9 @@ storage/signing provider exists):
   "research, not investment advice" note, and never present a distance or date the sources do not state.
 - Listing portals (MagicBricks, 99acres, Housing, NoBroker, OLX, …) are filtered out of the sources.
 Orders are stored in the `property_service_orders` collection with buyer, property, service, amount,
-status and timestamps; add a payment reference and idempotency key when a gateway is wired in.
+status, timestamps and the `payment` block (Razorpay order/payment/refund ids, amount in paise, expiry). The
+`payment_events` collection keeps the lifecycle audit. Signatures are checked locally; Razorpay webhooks and
+verification/polling are idempotent, so a retried callback cannot release the service twice or charge twice.
 
 Privacy and abuse notes:
 

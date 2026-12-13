@@ -150,6 +150,12 @@ served from a semantic cache (MongoDB, cosine similarity ≥ 0.9) and never reac
 | `POST /api/properties/{id}/services/DOCUMENT_VERIFICATION` | Paid document verification report (₹499) |
 | `POST /api/properties/{id}/services/SITE_VISIT` | Paid site-visit booking (₹199) |
 | `POST /api/properties/{id}/services/LOCATION_INSIGHTS` | Paid real-time internet research with a buy/rent/hold recommendation (₹799, needs `TAVILY_API_KEY`) |
+| `POST /api/payments/razorpay/verify` | Confirms the ids Razorpay Checkout returned after payment |
+| `POST /api/payments/razorpay/webhook` | Signed Razorpay webhook (`payment.captured`, `order.paid`, `payment.failed`, `refund.*`) |
+| `GET /api/payments/orders/{id}` | Order state; polls Razorpay and fulfils deferred work while pending |
+| `POST /api/payments/orders/{id}/cancel` | Abandons an unpaid checkout and records the reason |
+| `POST /api/payments/orders/{id}/refund` | Admin refund (`X-Admin-Key` = `LEARNAI_ADMIN_KEY`) |
+| `GET /api/payments/orders/{id}/events` | Payment audit trail for the order |
 
 The rent, video, privacy and paid-service contract is specified in
 [docs/property-services-api.md](docs/property-services-api.md). The same endpoints are stubbed in
@@ -293,33 +299,67 @@ curl -o clip.mp4 http://localhost:8080/api/properties/{id}/videos/{videoId}
 MP4, MOV and WebM up to 50 MB are accepted (`415`/`413` otherwise). Files are stored under
 `learnai.videos.dir` (default `videos`, env `LEARNAI_VIDEOS_DIR`) and the metadata on the listing.
 
-### Paid services
+### Paid services and Razorpay
 
-No payment provider is configured, so orders are recorded as `PAID` immediately. A paid service requires the
-listing to be `AVAILABLE` (409 otherwise).
+Payments run through the **official Razorpay MCP server** in the local Docker Desktop MCP Toolkit. The backend starts
+`docker mcp gateway run --profile profile --transport stdio` on the first payment request, creates the Razorpay order
+over MCP, and verifies Checkout signatures locally (the Key Secret never reaches the browser). A paid service requires
+the listing to be `AVAILABLE` (409 otherwise); without Razorpay configuration the endpoint answers `503` with a
+message that says what is missing.
+
+Setup:
+
+1. Docker Desktop → **MCP Toolkit** → **Razorpay** → configure **Key ID** and **Key Secret** (test keys are fine).
+2. Start the backend with the same values plus the webhook secret:
+   `RAZORPAY_KEY_ID=rzp_test_... RAZORPAY_KEY_SECRET=... RAZORPAY_WEBHOOK_SECRET=... ./mvnw spring-boot:run`.
+3. Optional: in the Razorpay dashboard add the webhook `https://<your-host>/api/payments/razorpay/webhook` with the
+   events `payment.captured`, `payment.failed` and `refund.processed` and the secret from step 2 (needed when the buyer
+   pays but the browser never calls verify, e.g. a closed tab).
+4. Set `LEARNAI_ADMIN_KEY` to enable the refund endpoint. For demos without keys use
+   `LEARNAI_PAYMENTS_MODE=simulated`, which marks orders `PAID` directly (the WireMock UI uses this behaviour).
+
+Flow:
+
+1. `POST /api/properties/{id}/services/{code}` stores the order as `PAYMENT_PENDING` and returns its `payment`
+   (`orderId`, `keyId`, `amountPaise`, `currency`, `checkoutName`, `expiresAt`).
+2. The Angular page loads Razorpay Checkout (`checkout.js`) with those ids and opens the payment window.
+3. On success the browser posts the three checkout ids to `/api/payments/razorpay/verify`; the backend checks
+   `HMAC-SHA256(orderId|paymentId, keySecret)`, captures an authorized payment if needed, and only then releases
+   `sellerContact`/`fullAddress`, the verification report, the meeting or the location report. Signed webhooks do the
+   same when the browser goes away, and `GET /api/payments/orders/{id}` polls Razorpay as a third path. All three are
+   idempotent.
+4. Closing the window without paying leaves the order pending; the page can reopen Checkout or cancel it
+   (`POST /api/payments/orders/{id}/cancel`). Razorpay orders expire on their own; pending orders are marked
+   `CANCELLED`/`EXPIRED` after `learnai.payments.pending-ttl` (30 minutes).
+5. `POST /api/payments/orders/{id}/refund` with the `X-Admin-Key` header refunds a captured payment through
+   Razorpay and marks the order `REFUNDED`; the unlocked details are hidden again.
+
+`LOCATION_INSIGHTS` research is deferred until the payment is confirmed, so abandoned checkouts spend no Tavily
+credits. Order states: `PAYMENT_PENDING`, `PAID`, `CANCELLED`, `REFUNDED`, `FAILED` (`REQUESTED` is reserved for an
+asynchronous provider). Every step is appended to the `payment_events` collection and the application log.
 
 ```bash
-# Full address and seller contact (₹199)
+# 1) Create the order; response carries payment.orderId and payment.keyId
 curl -H 'Content-Type: application/json' -d '{"buyerName": "Neha Singh", "buyerContact": "neha@example.com"}' \
   http://localhost:8080/api/properties/{id}/services/CONTACT_UNLOCK
 
-# Document-verification report (₹499)
-curl -H 'Content-Type: application/json' -d '{"buyerName": "Neha Singh", "buyerContact": "neha@example.com"}' \
-  http://localhost:8080/api/properties/{id}/services/DOCUMENT_VERIFICATION
+# 2) After Checkout succeeds
+curl -H 'Content-Type: application/json' -d '{"razorpayOrderId": "order_...", "razorpayPaymentId": "pay_...",
+  "razorpaySignature": "..."}' http://localhost:8080/api/payments/razorpay/verify
 
-# Site visit (₹199); date and time are IST and must be in the future
-curl -H 'Content-Type: application/json' \
-  -d '{"buyerName": "Neha Singh", "buyerContact": "neha@example.com", "preferredDate": "2026-11-25", "preferredTime": "15:30"}' \
-  http://localhost:8080/api/properties/{id}/services/SITE_VISIT
-
-# Real-time location research (₹799, needs TAVILY_API_KEY; 503 without it)
-curl -H 'Content-Type: application/json' -d '{"buyerName": "Neha Singh", "buyerContact": "neha@example.com"}' \
-  http://localhost:8080/api/properties/{id}/services/LOCATION_INSIGHTS
+# 3) Poll (also fulfils deferred work), cancel or refund
+curl http://localhost:8080/api/payments/orders/{orderId}
+curl -H 'Content-Type: application/json' -d '{"reason": "Buyer changed their mind"}' \
+  http://localhost:8080/api/payments/orders/{orderId}/cancel
+curl -X POST -H 'X-Admin-Key: ...' http://localhost:8080/api/payments/orders/{orderId}/refund
+curl http://localhost:8080/api/payments/orders/{orderId}/events
 ```
 
+With `LEARNAI_PAYMENTS_MODE=simulated` the same order requests return `PAID` immediately (no checkout) and refunds are
+recorded locally; this is what the tests and the WireMock demo use.
+
 Orders are stored in `property_service_orders`. `CONTACT_UNLOCK` returns `sellerContact` and `fullAddress`,
-`DOCUMENT_VERIFICATION` returns a `verification` report and `SITE_VISIT` returns a `meeting` with
-`scheduledAt` in IST.
+`DOCUMENT_VERIFICATION` returns a `verification` report and `SITE_VISIT` returns a `meeting` with `scheduledAt` in IST.
 
 `LOCATION_INSIGHTS` searches the live web (Tavily, including `gov.in`/`nic.in` for transport, roads, water and
 planning) for eight KPIs around the locality — upcoming metro/railway/bus-stand projects, road widening, water and
@@ -342,7 +382,8 @@ sanitation, power upgrades, schools, hospitals, new construction and price trend
 }
 ```
 
-Each report is executed at order time (no cached report); the verdict is rule-based (risks such as land acquisition or
+Each report is generated after the payment is confirmed (live mode) or at order time (simulated mode), so an
+abandoned checkout does not spend Tavily credits; the verdict is rule-based (risks such as land acquisition or
 a stay order force `HOLD`, otherwise the weighted KPI score decides `BUY`/`RENT`/`HOLD` for the listing type) and
 Gemini writes the KPI and overall narratives. Search snippets are a research aid: confirm approvals, distances and
 project timelines with the municipal corporation or RERA before paying a token amount.
